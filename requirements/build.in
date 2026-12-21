@@ -1,0 +1,2 @@
+# Keep the build backend inside the hashed test environment.
+setuptools>=68

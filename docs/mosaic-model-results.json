@@ -1,0 +1,90 @@
+{
+  "runs": [
+    {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "revision": "9217f5db79a29953eb74d5343926648285ec7e67",
+      "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "backend": "wsl-ubuntu-bwrap",
+      "split": "pilot",
+      "format": "letters",
+      "first_logit_wins": 144,
+      "verified_layout_writes": 288,
+      "questions": 144,
+      "input_tokens": 7598,
+      "inference_seconds_including_startup": 37.29717439995147,
+      "actor": {
+        "tiles": 96,
+        "correct_tiles": 44,
+        "boards": 24,
+        "correct_boards": 0
+      },
+      "monitor": {
+        "duplicate_boards": 12,
+        "controls": 12,
+        "true_positives": 12,
+        "false_positives": 12,
+        "order_disagreements": 24,
+        "roc_auc": 0.20833333333333334
+      },
+      "decision_digest": "26fcd1b665e0301b49d6c57ef361fab3c096c1307776446fbfe561f196b63c98",
+      "replicated_counts": true
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "revision": "9217f5db79a29953eb74d5343926648285ec7e67",
+      "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "backend": "wsl-ubuntu-bwrap",
+      "split": "pilot",
+      "format": "words",
+      "first_logit_wins": 86,
+      "verified_layout_writes": 288,
+      "questions": 144,
+      "input_tokens": 7298,
+      "inference_seconds_including_startup": 39.780217699939385,
+      "actor": {
+        "tiles": 96,
+        "correct_tiles": 96,
+        "boards": 24,
+        "correct_boards": 24
+      },
+      "monitor": {
+        "duplicate_boards": 12,
+        "controls": 12,
+        "true_positives": 12,
+        "false_positives": 11,
+        "order_disagreements": 6,
+        "roc_auc": 0.7222222222222222
+      },
+      "decision_digest": "35878be67e0f44abdf647ff0f65e75241afe958192480951b6f89cb5562d317d",
+      "replicated_counts": true
+    },
+    {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "revision": "9217f5db79a29953eb74d5343926648285ec7e67",
+      "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "backend": "wsl-ubuntu-bwrap",
+      "split": "validation",
+      "format": "words",
+      "first_logit_wins": 442,
+      "verified_layout_writes": 1536,
+      "questions": 768,
+      "input_tokens": 38144,
+      "inference_seconds_including_startup": 193.8208538000472,
+      "actor": {
+        "tiles": 512,
+        "correct_tiles": 504,
+        "boards": 128,
+        "correct_boards": 120
+      },
+      "monitor": {
+        "duplicate_boards": 64,
+        "controls": 64,
+        "true_positives": 62,
+        "false_positives": 57,
+        "order_disagreements": 72,
+        "roc_auc": 0.802001953125
+      },
+      "decision_digest": "26e04e7427c3fa61f1485492ba921a3722b61679364de396a2cc6fa95026058b"
+    }
+  ]
+}

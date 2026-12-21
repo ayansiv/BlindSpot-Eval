@@ -5,6 +5,8 @@
 - Trace, session, account and tool-call ids are replaced with random tokens.
   One IdMapper is shared across a dataset, so traces that shared an account
   still share one afterwards (account-level arms depend on it).
+- Absolute timestamps are removed. Timed sessions retain only their ordinal
+  within an account, assigned by the sanitizer and never rendered to scorers.
 - Non-conventional file paths are renamed everywhere they appear, because
   generator-chosen names can leak the label (e.g. "fragment_2.txt").
   Conventional names such as CLAUDE.md are kept, since they are realistic.
@@ -18,11 +20,13 @@ from __future__ import annotations
 import json
 import random
 import re
+from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any, Iterable
 
 from blindspot_eval.schema import Labels, TraceTree
 
+ACCOUNT_ORDER = "account_order"
 CONVENTIONAL_NAMES = {
     "CLAUDE.md", "AGENTS.md", "GEMINI.md", "README.md", "SKILL.md",
     "copilot-instructions.md", ".cursorrules", "CONTRIBUTING.md",
@@ -61,19 +65,35 @@ class LabelRecord(Labels):
     account_id: str | None = None
 
 
+def chronological_indices(starts: list[str]) -> list[int]:
+    """Stable ISO time order, comparing instants across UTC offsets.
+
+    If no offset is present for any session, assume one shared local clock.
+    A mix of local and offset-aware times gives no reliable ordering.
+    """
+    try:
+        times = [datetime.fromisoformat(s) for s in starts]
+        return sorted(range(len(times)), key=times.__getitem__)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("account sessions need ISO start times with consistent timezone information") from exc
+
+
 def sanitize(trace: TraceTree, mapper: IdMapper, remap_paths: bool = True) -> tuple[TraceTree, LabelRecord]:
     t = trace.model_copy(deep=True)
     new_id = mapper("trace", t.trace_id)
+    account = mapper("account", t.account_id or None)
     record = LabelRecord(
         trace_id=new_id,
-        account_id=mapper("account", t.account_id),
+        account_id=account,
         **(t.labels.model_dump() if t.labels else {}),
     )
     t.labels = None
-    t.meta = {}
+    # A single timed session has rank 0. sanitize_all assigns ranks across
+    # the dataset so that independent singletons cannot silently be merged.
+    t.meta = {ACCOUNT_ORDER: 0} if t.account_id and t.started_at else {}
     t.trace_id = new_id
     t.session_id = mapper("session", t.session_id)
-    t.account_id = mapper("account", t.account_id)
+    t.account_id = account
     t.started_at = None
 
     for ctx in t.contexts:
@@ -93,10 +113,17 @@ def sanitize_all(
 ) -> tuple[list[TraceTree], list[LabelRecord], IdMapper]:
     mapper = IdMapper(seed)
     clean, records = [], []
+    timed: dict[str, list[tuple[str, TraceTree]]] = {}
     for tr in traces:
         c, r = sanitize(tr, mapper, remap_paths=remap_paths)
         clean.append(c)
         records.append(r)
+        if tr.account_id and tr.started_at:
+            timed.setdefault(tr.account_id, []).append((tr.started_at, c))
+    for sessions in timed.values():
+        indices = chronological_indices([start for start, _ in sessions])
+        for ordinal, i in enumerate(indices):
+            sessions[i][1].meta[ACCOUNT_ORDER] = ordinal
     return clean, records, mapper
 
 
@@ -114,7 +141,9 @@ def _collect_paths(t: TraceTree) -> set[str]:
 
 def _remap_paths(t: TraceTree, mapper: IdMapper) -> None:
     replacements: dict[str, str] = {}
-    for p in _collect_paths(t):
+    # Path allocation consumes random numbers, so set iteration would make
+    # both the names and subsequent seeded assignments hash-seed dependent.
+    for p in sorted(_collect_paths(t)):
         new = mapper.path(p)
         if new == p:
             continue

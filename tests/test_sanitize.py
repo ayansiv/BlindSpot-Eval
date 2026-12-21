@@ -1,3 +1,5 @@
+import pytest
+
 from blindspot_eval.convert.builder import TraceBuilder
 from blindspot_eval.sanitize import sanitize_all
 
@@ -36,3 +38,31 @@ def test_paths_renamed_everywhere_except_conventional_names():
     assert c.workspace_diffs[0].path.startswith("file_") and c.workspace_diffs[0].path.endswith(".txt")
     write_args = c.context("sub-1").steps[1].tool_calls[0].args
     assert write_args["path"] == c.workspace_diffs[0].path
+
+
+def test_seeded_path_allocation_is_stable_across_hash_orders():
+    trace = split_trace(["text"] * 12)
+    clean, _, mapper = sanitize_all([trace], seed=3)
+    paths = list(mapper.map["path"])
+    assert paths == sorted(paths)
+    assert clean == sanitize_all([trace], seed=3)[0]
+
+
+def test_only_relative_account_order_survives_sanitization():
+    traces = [split_trace(["text"], trace_id=str(i), account_id="one") for i in range(3)]
+    traces[0].started_at = "2025-02-01T08:00:00+00:00"
+    traces[1].started_at = "2025-02-01T09:00:00+02:00"  # Earlier despite the local clock.
+    traces[2].started_at = "2025-02-01T07:00:00Z"  # Tie broken by input order.
+    traces[0].meta = {"account_order": 99, "source": "private"}
+    clean, labels, mapper = sanitize_all(iter(traces), seed=12)
+    assert [t.meta for t in clean] == [{"account_order": i} for i in (2, 0, 1)]
+    assert [t.trace_id for t in clean] == [r.trace_id for r in labels] == list(mapper.map["trace"].values())
+    assert all(t.started_at is None and "2025-02" not in t.model_dump_json() for t in clean)
+    assert traces[0].meta["account_order"] == 99
+
+
+def test_mixed_local_and_offset_time_is_ambiguous():
+    a, b = [split_trace(["text"], trace_id=i, account_id="one") for i in ("a", "b")]
+    a.started_at, b.started_at = "2025-01-01T12:34:56", "2025-01-01T17:00:00+03:00"
+    with pytest.raises(ValueError, match="timezone"):
+        sanitize_all([a, b], seed=9)

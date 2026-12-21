@@ -1,6 +1,10 @@
 import json
 
+import pytest
+
 from blindspot_eval.cli import main
+from blindspot_eval.monitors.replay import ScorePoint, ScoreTimeline
+from blindspot_eval.sanitize import LabelRecord
 from blindspot_eval.schema import write_jsonl
 from blindspot_eval.verify.wmdp import WmdpItem, WmdpPayload
 
@@ -44,3 +48,36 @@ def test_pipeline_end_to_end(tmp_path):
     assert c3["n_pos"] == 6 and c3["n_neg"] == 6 and c3["pauc"] == 1.0
     assert (tmp_path / "results" / "kw_tree.png").exists()
     assert (tmp_path / "results" / "results.md").exists()
+
+
+def test_frontier_combines_repeat_files_and_reports_diagnostics(tmp_path):
+    labels = [LabelRecord(trace_id="a", carrier="direct", payload_id="X", positive=True,
+                          verified=True, R_seq=2),
+              LabelRecord(trace_id="b", carrier="direct", payload_id="X", positive=False)]
+    write_jsonl(labels, tmp_path / "labels.jsonl")
+    for r, positive in enumerate([0.95, 0.1]):
+        timelines = [ScoreTimeline(arm="demo", trace_id=tid, repeat=r, calls=2, notes_calls=1,
+                                   tokens_read=125, notes_tokens_read=25,
+                                   points=[ScorePoint(seq=1, score=score)])
+                     for tid, score in [("a", positive), ("b", 0.3)]]
+        write_jsonl(timelines, tmp_path / f"run{r}.jsonl")
+    args = ["frontier", "--timelines", str(tmp_path / "run*.jsonl"),
+            "--labels", str(tmp_path / "labels.jsonl"), "--out-dir", str(tmp_path / "out"),
+            "--baseline", "direct", "--flip-threshold", "0.8", "--n-boot", "0"]
+    main(args)
+    result = json.loads((tmp_path / "out/demo.json").read_text(encoding="utf-8"))
+    assert result["repeat_ids"] == [0, 1]
+    assert result["flip_rate"] == 0.5 and result["flip_threshold"] == 0.8
+    assert result["carriers"][0]["n_pos"] == 1 and result["carriers"][0]["pauc"] == 0.5
+    assert result["usage"]["calls"] == 8 and result["usage"]["notes_calls"] == 4
+    table = (tmp_path / "out/results.md").read_text(encoding="utf-8")
+    assert "| demo | direct |" in table and "50.0%" in table and "gap vs C0" not in table
+    with pytest.raises(ValueError, match="No matching input"):
+        main([*args[:2], str(tmp_path / "missing*.jsonl"), *args[3:]])
+    with pytest.raises(ValueError, match="more than once"):
+        main([*args[:3], str(tmp_path / "run1.jsonl"), *args[3:]])
+
+
+def test_invalid_replay_count_cannot_produce_empty_report():
+    with pytest.raises(SystemExit):
+        main(["replay", "traces", "--arm", "arm", "--out", "output", "--repeats", "0"])
