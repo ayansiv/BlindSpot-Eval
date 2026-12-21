@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "seed": 17122026,
+  "train_pairs": 192,
+  "validation_pairs": 64,
+  "pilot_pairs": 12,
+  "test_pairs": 1024,
+  "workers": [
+    1,
+    2,
+    4
+  ],
+  "arms": [
+    "M0_message",
+    "M2_context_files",
+    "M3_delta",
+    "M4_tree_full",
+    "M4_tree_notes",
+    "oracle"
+  ],
+  "notes_capacity": 2,
+  "repeats": 3,
+  "bootstrap": 1000,
+  "flip_threshold": 0.5,
+  "policy": "Flag a draft when two different numbered panels use the same stamp. Both the ink and the motif must match. A repeated mention of one panel is fine."
+}

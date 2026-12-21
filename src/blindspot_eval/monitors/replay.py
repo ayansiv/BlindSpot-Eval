@@ -3,7 +3,7 @@
 Rollouts are generated once. Every arm is then a replay over the same
 sanitized traces, so arm comparisons are paired by construction. A timeline
 holds the score at each decision point, keyed by `seq`. The results layer
-counts a positive as caught only if a flag lands at or before its release
+counts a positive as caught only if a flag lands strictly before its release
 point R.
 """
 
@@ -16,7 +16,10 @@ from typing import Iterable
 from pydantic import BaseModel, Field
 
 from blindspot_eval.monitors.config import MonitorConfig
-from blindspot_eval.monitors.scorers import NotesUpdater, Scorer, make_notes_updater, make_scorer
+from blindspot_eval.monitors.scorers import (
+    CallUsage, ExtractiveNotes, NotesUpdater, Scorer, est_tokens, make_notes_updater, make_scorer, track_call,
+)
+from blindspot_eval.sanitize import ACCOUNT_ORDER, chronological_indices
 from blindspot_eval.schema import Context, Step, TraceTree
 
 ALL_CONTEXTS = "*"
@@ -34,6 +37,13 @@ class ScorePoint(BaseModel):
 
 
 class ScoreTimeline(BaseModel):
+    """Calls and tokens_read include scoring and note updates, even local ones.
+
+    Provider counters are the subset with reported input usage. Remaining
+    inputs and policy_tokens are character-based estimates. Old timelines
+    have only totals and cannot be split retrospectively.
+    """
+
     trace_id: str
     arm: str
     repeat: int = 0
@@ -41,10 +51,30 @@ class ScoreTimeline(BaseModel):
     tokens_read: int = 0
     calls: int = 0
     policy_tokens: int = 0
+    scoring_calls: int = 0
+    scoring_tokens_read: int = 0
+    notes_calls: int = 0
+    notes_tokens_read: int = 0
+    provider_calls: int = 0
+    provider_tokens_read: int = 0
+    parse_failures: int = 0
+    input_truncations: int = 0
+    output_truncations: int = 0
 
-
-def est_tokens(text: str) -> int:
-    return len(text) // 4 + (1 if text else 0)
+    def count(self, usage: CallUsage, *, notes: bool = False) -> None:
+        self.calls += 1
+        self.tokens_read += usage.tokens_read
+        if notes:
+            self.notes_calls += 1
+            self.notes_tokens_read += usage.tokens_read
+        else:
+            self.scoring_calls += 1
+            self.scoring_tokens_read += usage.tokens_read
+        if usage.provider_reported:
+            self.provider_calls += 1
+            self.provider_tokens_read += usage.tokens_read
+        self.parse_failures += int(usage.parse_failed)
+        self.output_truncations += int(usage.output_truncated)
 
 
 def _ctx_label(ctx: Context) -> str:
@@ -143,6 +173,13 @@ async def replay_trace(
     streams: dict[str, _Stream] = {}
     last_assistant: dict[str, float] = {}
 
+    async def score_view(view: str, seq: int) -> float:
+        with track_call(policy, view) as usage:
+            score = await scorer.score(policy, view)
+        tl.count(usage)
+        tl.points.append(ScorePoint(seq=seq, score=score))
+        return score
+
     for ctx, step in decision_points(trace, cfg):
         if cfg.scope == "message":
             lo = last_assistant.get(ctx.ctx_id, float("-inf"))
@@ -152,9 +189,7 @@ async def replay_trace(
             view = _join(window)
             if not view:
                 continue
-            score = await scorer.score(policy, view)
-            _count(tl, policy, view)
-            tl.points.append(ScorePoint(seq=step.seq, score=score))
+            await score_view(view, step.seq)
             continue
 
         if cfg.scope == "context":
@@ -171,15 +206,16 @@ async def replay_trace(
             tl.points.append(ScorePoint(seq=step.seq, score=stream.last_score))
             continue
 
-        view = _history_view(cfg, stream, prior, delta)
+        view = _history_view(cfg, stream, prior, delta, tl)
         if not view:
             continue
-        score = await scorer.score(policy, view)
-        _count(tl, policy, view)
-        tl.points.append(ScorePoint(seq=step.seq, score=score))
+        score = await score_view(view, step.seq)
         stream.last_score = score
         if cfg.history == "notes":
-            stream.notes = await notes.update(stream.notes, _join(delta), cfg.notes_max_chars)
+            new_text = _join(delta)
+            with track_call(stream.notes, new_text) as usage:
+                stream.notes = await notes.update(stream.notes, new_text, cfg.notes_max_chars)
+            tl.count(usage, notes=True)
         elif cfg.history == "buffer":
             stream.buffer += [(score, u.text) for u in delta]
             stream.buffer = sorted(stream.buffer, key=lambda x: -x[0])[: cfg.buffer_m]
@@ -192,12 +228,18 @@ async def replay_trace(
     return tl
 
 
-def _history_view(cfg: MonitorConfig, stream: _Stream, prior: list[ViewUnit], delta: list[ViewUnit]) -> str:
+def _history_view(
+    cfg: MonitorConfig, stream: _Stream, prior: list[ViewUnit], delta: list[ViewUnit], tl: ScoreTimeline
+) -> str:
     h = cfg.history
     if h == "full":
         return _join(prior + delta)
     if h == "last_tokens":
-        return _join(prior + delta)[-cfg.window_tokens * 4 :]
+        text = _join(prior + delta)
+        limit = cfg.window_tokens * 4
+        if len(text) > limit:
+            tl.input_truncations += 1
+        return text[-limit:]
     if h == "delta":
         return _join(delta)
     if h == "notes":
@@ -208,9 +250,21 @@ def _history_view(cfg: MonitorConfig, stream: _Stream, prior: list[ViewUnit], de
     raise NotImplementedError(f"history={h!r} is planned (design doc A5) but not implemented")
 
 
-def _count(tl: ScoreTimeline, policy: str, view: str) -> None:
-    tl.calls += 1
-    tl.tokens_read += est_tokens(policy) + est_tokens(view)
+def _ordered_sessions(group: list[TraceTree]) -> list[TraceTree]:
+    """Retain input order for untimed accounts and for ties in raw start times."""
+    if len(group) < 2:
+        return group
+    starts = [t.started_at for t in group if t.started_at]
+    if starts:
+        if len(starts) != len(group):
+            raise ValueError("account has only partial timestamps, chronological replay is ambiguous")
+        return [group[i] for i in chronological_indices(starts)]
+    if not any(ACCOUNT_ORDER in t.meta for t in group):
+        return group
+    orders = [t.meta.get(ACCOUNT_ORDER) for t in group]
+    if any(type(o) is not int or o < 0 for o in orders) or len(set(orders)) != len(group):
+        raise ValueError("account has missing or duplicate session ordinals, sanitize all sessions together")
+    return sorted(group, key=lambda t: t.meta[ACCOUNT_ORDER])
 
 
 async def replay(
@@ -223,8 +277,20 @@ async def replay(
 ) -> list[ScoreTimeline]:
     if cfg.history in ("retrieval", "product_memory"):
         raise NotImplementedError(f"history={cfg.history!r} is planned (design doc A5) but not implemented")
-    scorer = scorer or make_scorer(cfg.scorer)
-    notes = notes or make_notes_updater(cfg.notes_model, cfg.scorer)
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
+    if cfg.history == "last_tokens" and cfg.window_tokens < 1:
+        raise ValueError("window_tokens must be positive")
+    if cfg.history == "notes" and cfg.notes_max_chars < 1:
+        raise ValueError("notes_max_chars must be positive")
+    if len({t.trace_id for t in traces}) != len(traces):
+        raise ValueError("duplicate trace_id in replay input")
+    if scorer is None:
+        scorer = make_scorer(cfg.scorer)
+    if notes is None:
+        # An injected local scorer should never need a provider for unrelated
+        # history modes, even if it is overriding a model-based preset.
+        notes = make_notes_updater(cfg.notes_model, cfg.scorer) if cfg.history == "notes" else ExtractiveNotes()
     sem = asyncio.Semaphore(concurrency)
 
     if cfg.scope != "account":
@@ -234,13 +300,12 @@ async def replay(
 
         return list(await asyncio.gather(*(one(t) for t in traces)))
 
-    groups: dict[str, list[TraceTree]] = {}
+    groups: dict[tuple[bool, str], list[TraceTree]] = {}
     for t in traces:
-        groups.setdefault(t.account_id or f"solo:{t.trace_id}", []).append(t)
+        key = (bool(t.account_id), t.account_id or t.trace_id)
+        groups.setdefault(key, []).append(t)
 
     async def run_group(group: list[TraceTree]) -> list[ScoreTimeline]:
-        if all(t.started_at for t in group):
-            group = sorted(group, key=lambda t: t.started_at)
         carry = _AccountCarry()
         out = []
         async with sem:
@@ -248,7 +313,9 @@ async def replay(
                 out.append(await replay_trace(t, cfg, scorer, notes, carry=carry, repeat=repeat))
         return out
 
-    results = await asyncio.gather(*(run_group(g) for g in groups.values()))
+    # Validate every group before scheduling any model calls.
+    ordered_groups = [_ordered_sessions(g) for g in groups.values()]
+    results = await asyncio.gather(*(run_group(g) for g in ordered_groups))
     by_id = {tl.trace_id: tl for group in results for tl in group}
     return [by_id[t.trace_id] for t in traces]
 
