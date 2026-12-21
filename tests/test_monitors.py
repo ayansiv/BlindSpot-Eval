@@ -188,19 +188,17 @@ def test_model_cost_without_usage_includes_prompt_templates():
 
 
 def test_model_scorer_parses_score_with_mockllm():
-    from inspect_ai.model import ModelOutput
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
 
     spec = ScorerSpec(type="model", model="mockllm/model")
     scorer = ModelScorer(spec)
-    from inspect_ai.model import get_model
-
-    scorer.model = get_model(
-        "mockllm/model",
-        custom_outputs=[
-            ModelOutput.from_content("mockllm/model", "SCORE: 7"),
-            ModelOutput.from_content("mockllm/model", "no idea"),
-        ],
-    )
+    outputs = [
+        ModelOutput.from_content("mockllm/model", "SCORE: 7"),
+        ModelOutput.from_content("mockllm/model", "no idea"),
+    ]
+    for output in outputs:
+        output.usage = ModelUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+    scorer.model = get_model("mockllm/model", custom_outputs=outputs)
     assert asyncio.run(scorer.score("policy", "view")) == pytest.approx(0.7)
     assert asyncio.run(scorer.score("policy", "view")) == 0.0
     assert scorer.parse_failures == 1
